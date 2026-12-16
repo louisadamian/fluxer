@@ -32,6 +32,26 @@ const char *fluxer_vips_error_buffer(void) {
     return vips_error_buffer();
 }
 
+static int fluxer_is_avif_sequence(const void* buf, size_t len){
+    const char* p = buf;
+    return len>= 12 && strncmp(p+4, "ftyp", 4)==0 && (strncmp(p+8, "avis",4)==0 || strncmp(p+8, "avio",4)==0);
+}
+
+
+VipsImage* fluxer_vips_image_from_buffer(const void* buf, size_t len, const char* option_string, ...) {
+    if (!fluxer_is_avif_sequence(buf, len)){
+        return vips_image_new_from_buffer(buf, len, option_string, NULL);
+    }
+    VipsImage* out = NULL;
+    VipsBlob *blob = vips_blob_new(NULL, buf, len);
+    va_list ap;
+    va_start(ap, option_string);
+    int result = vips_call_split_option_string("heifload_buffer",option_string, ap, blob, &out);
+    va_end(ap);
+    vips_area_unref(VIPS_AREA(blob));
+    return result == 0 ? out: NULL;
+}
+
 void fluxer_vips_tune_for_server(int per_pipeline_threads) {
     assert(per_pipeline_threads >= 1 && per_pipeline_threads <= FLUXER_MAX_THREADS_PER_PIPELINE);
     vips_concurrency_set(per_pipeline_threads);
@@ -53,7 +73,7 @@ int fluxer_vips_probe_animated(const void *buf, size_t len, int *width, int *hei
     if (buf == NULL || len == 0) return FLUXER_NATIVE_STATUS_CODEC_FAILURE;
     int status = fluxer_bmff_sample_tables_validate(buf, len);
     if (status != FLUXER_NATIVE_STATUS_OK) return status;
-    VipsImage *header = vips_image_new_from_buffer(buf, len, "n=1", NULL);
+    VipsImage *header = fluxer_vips_image_from_buffer(buf, len, "n=1", NULL);
     if (header == NULL) {
         return FLUXER_NATIVE_STATUS_CODEC_FAILURE;
     }
@@ -98,7 +118,7 @@ VipsImage *fluxer_vips_image_new_from_buffer(const void *buf, size_t len, const 
     if (fluxer_bmff_sample_tables_validate(buf, len) != FLUXER_NATIVE_STATUS_OK) {
         return NULL;
     }
-    return vips_image_new_from_buffer(buf, len, option_string, NULL);
+    return fluxer_vips_image_from_buffer(buf, len, option_string, NULL);
 }
 
 VipsImage *fluxer_vips_image_new_from_memory(const void *data, size_t size, int width, int height, int bands, int format) {
@@ -490,15 +510,21 @@ static int fluxer_vips_uncropped_thumbnail(
     assert(request != NULL);
     assert(options != NULL);
     assert(loaded != NULL);
-    g_object_unref(loaded);
     int target_width = request->width;
     int target_height = request->height;
     if (target_width == 0) target_width = VIPS_MAX_COORD;
     if (target_height == 0) target_height = VIPS_MAX_COORD;
-    int result = vips_thumbnail_buffer(
-        (void *)request->data, request->len, request->output, target_width,
-        "height", target_height, "size", VIPS_SIZE_DOWN,
-        "no_rotate", FALSE, "option_string", options, NULL);
+    int result;
+    if (fluxer_is_avif_sequence(request->data, request->len)) {
+        result = vips_thumbnail_image(loaded, request->output, target_width,
+            "height", target_height, "size", VIPS_SIZE_DOWN,
+            "no_rotate", FALSE, "option_string", options, NULL);
+    } else {
+        result = vips_thumbnail_buffer(
+            (void *)request->data, request->len, request->output, target_width,
+            "height", target_height, "size", VIPS_SIZE_DOWN,
+            "no_rotate", FALSE, "option_string", options, NULL);
+    }
     int status = fluxer_vips_operation_status(result, request->output);
     if (status != FLUXER_NATIVE_STATUS_OK) return status;
     status = fluxer_vips_image_work_bounds_status(
@@ -659,7 +685,7 @@ int fluxer_vips_thumbnail_buffer_ex(
     status = fluxer_bmff_sample_tables_validate(buf, len);
     if (status != FLUXER_NATIVE_STATUS_OK) return status;
     const char *options = fluxer_vips_thumbnail_options(&request);
-    VipsImage *loaded = vips_image_new_from_buffer(buf, len, options, NULL);
+    VipsImage *loaded = fluxer_vips_image_from_buffer(buf, len, options, NULL);
     if (loaded == NULL) return FLUXER_NATIVE_STATUS_CODEC_FAILURE;
     status = fluxer_vips_image_work_bounds_status(
         loaded, max_pages, max_total_pixels);
